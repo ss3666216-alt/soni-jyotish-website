@@ -1,0 +1,787 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { motion } from 'framer-motion';
+
+// --- Firebase Imports ---
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, collection, addDoc, serverTimestamp } from 'firebase/firestore';
+import { setLogLevel } from 'firebase/firestore';
+
+// Set Firebase log level for debugging
+// setLogLevel('Debug');
+
+// Global variables provided by the environment
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+
+// Data for the Nine Planetary Stones (Navratna)
+const navratnaStones = [
+  { stone: 'Manik (Ruby)', planet: 'Sun', color: 'bg-red-600', benefit: 'Authority, confidence, and courage. Strengthens the spirit and career success.', icon: '☀️' },
+  { stone: 'Moti (Pearl)', planet: 'Moon', color: 'bg-blue-400', benefit: 'Peace of mind, emotional stability, and prosperity. Calms the senses.', icon: '🌕' },
+  { stone: 'Moonga (Coral)', planet: 'Mars', color: 'bg-red-400', benefit: 'Energy, determination, and protection from harm. Overcomes debts and obstacles.', icon: '🔥' },
+  { stone: 'Panna (Emerald)', planet: 'Mercury', color: 'bg-green-500', benefit: 'Intellect, communication skills, and business acumen. Enhances memory and focus.', icon: '🧠' },
+  { stone: 'Pukhraj (Yellow Sapphire)', planet: 'Jupiter', color: 'bg-yellow-500', benefit: 'Fortune, wisdom, and wealth. Brings marital bliss and spiritual growth.', icon: '👑' },
+  { stone: 'Heera (Diamond)', planet: 'Venus', color: 'bg-sky-200', benefit: 'Luxury, success in arts, and harmonious relationships. Boosts charm and comfort.', icon: '💎' },
+  { stone: 'Neelam (Blue Sapphire)', planet: 'Saturn', color: 'bg-indigo-700', benefit: 'Discipline, career stability, and justice. Fast-acting in providing good fortune.', icon: '⚖️' },
+  { stone: 'Gomed (Hessonite)', planet: 'Rahu', color: 'bg-orange-800', benefit: 'Relief from negativity, focus, and success in politics/public life. Clarifies confusion.', icon: '🌑' },
+  { stone: 'Lehsunia (Cat\'s Eye)', planet: 'Ketu', color: 'bg-yellow-700', benefit: 'Spiritual enlightenment, protection from unseen evils, and financial stability.', icon: '👁️' },
+];
+
+// Helper function to write a string to a DataView (used for WAV header)
+function writeString(view, offset, string) {
+  for (let i = 0; i < string.length; i++) {
+    view.setUint8(offset + i, string.charCodeAt(i));
+  }
+}
+
+// Helper to convert base64 to ArrayBuffer
+const base64ToArrayBuffer = (base64) => {
+  const binaryString = window.atob(base64);
+  const len = binaryString.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binaryString.charCodeAt(i);
+  }
+  return bytes.buffer;
+};
+
+// Helper to convert PCM 16-bit audio to WAV Blob
+const pcmToWav = (pcm16, sampleRate) => {
+  const numChannels = 1;
+  const bitsPerSample = 16;
+  const byteRate = sampleRate * numChannels * (bitsPerSample / 8);
+  const blockAlign = numChannels * (bitsPerSample / 8);
+
+  const buffer = new ArrayBuffer(44 + pcm16.byteLength);
+  const view = new DataView(buffer);
+  
+  // RIFF identifier
+  writeString(view, 0, 'RIFF');
+  // file length
+  view.setUint32(4, 36 + pcm16.byteLength, true);
+  // RIFF type
+  writeString(view, 8, 'WAVE');
+  // format chunk identifier
+  writeString(view, 12, 'fmt ');
+  // format chunk length
+  view.setUint32(16, 16, true);
+  // sample format (1 = PCM)
+  view.setUint16(20, 1, true);
+  // number of channels
+  view.setUint16(22, numChannels, true);
+  // sample rate
+  view.setUint32(24, sampleRate, true);
+  // byte rate
+  view.setUint32(28, byteRate, true);
+  // block align
+  view.setUint16(32, blockAlign, true);
+  // bits per sample
+  view.setUint16(34, bitsPerSample, true);
+  // data chunk identifier
+  writeString(view, 36, 'data');
+  // data chunk length
+  view.setUint32(40, pcm16.byteLength, true);
+
+  // Write PCM data
+  let offset = 44;
+  for (let i = 0; i < pcm16.length; i++, offset += 2) {
+    view.setInt16(offset, pcm16[i], true);
+  }
+
+  return new Blob([buffer], { type: 'audio/wav' });
+};
+
+
+// Main Component (renamed from HomePage to App)
+export default function App() {
+  const businessName = 'Soni Jyotish';
+  const ownerName = 'Manoj Soni';
+  const builderName = 'Sunny Soni'; 
+  const tagline = 'Complete Vedic Astrology, Palmistry, and Authentic Spiritual Remedies'; 
+  const address = 'Katras, Dhanbad, Jharkhand';
+  const phone = '9534062373';
+
+  // Data for Consultation Services
+  const consultations = [
+    { title: 'Palm Reading & Analysis', desc: 'Detailed analysis of your major lines (Life, Head, Heart) and mounts to predict health, intelligence, and destiny.', icon: '🤚' },
+    { title: 'Kundali & Janam Patrika', desc: 'Accurate natal chart (birth chart) reading for life predictions, planetary periods (Dasha), and personalized advice.', icon: '📅' },
+    { title: 'Graha Dosh Analysis', desc: 'In-depth analysis of **Graha Dosh** (planetary afflictions) in your Kundali. Identifying the root cause of life issues and offering precise, traditional remedies.', icon: '🔮' }, 
+    { title: 'Remedy Prescription', desc: 'Offering practical and effective solutions, often involving Navratna stones, Yantras, or Malas, based on your consultation.', icon: '✨' },
+  ];
+
+  // --- State for Customer Info and Form Feedback ---
+  const [customerInfo, setCustomerInfo] = useState({ name: '', email: '', phone: '', problem: '', service: '' });
+  const [message, setMessage] = useState('');
+  const [loading, setLoading] = useState(false);
+
+  // --- State for Firebase ---
+  const [db, setDb] = useState(null);
+  const [userId, setUserId] = useState(null);
+  const [isAuthReady, setIsAuthReady] = useState(false);
+
+  // --- AI Assistant State ---
+  const [chatHistory, setChatHistory] = useState([
+    { role: 'model', text: `नमस्ते! मैं Soni AI Astrologer हूँ। मैं Soni Jyotish का सहायक हूँ और Palm Reading, Kundali, Graha Dosh, Navratna Stones और हमारे आध्यात्मिक उत्पादों के बारे में जानकारी दे सकता हूँ। आप क्या जानना चाहेंगे?` }
+  ]);
+  const [userInput, setUserInput] = useState('');
+  const [aiLoading, setAiLoading] = useState(false);
+  const chatEndRef = useRef(null);
+  const [isSpeaking, setIsSpeaking] = useState(false); // New state for TTS status
+
+  // Scroll to bottom of chat
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [chatHistory]);
+
+
+  // --- AI API Logic ---
+  const GEMINI_MODEL = 'gemini-2.5-flash-preview-09-2025';
+  const TTS_MODEL = 'gemini-2.5-flash-preview-tts';
+  const API_KEY = "";
+  
+  // Base URL for both models
+  const BASE_API_URL = `https://generativelanguage.googleapis.com/v1beta/models/`;
+
+  const SYSTEM_PROMPT = `
+    आप Soni AI Astrologer हैं, जो Soni Jyotish (संचालक मनोज सोनी) के लिए एक विशेषज्ञ ज्योतिषी सहायक के रूप में कार्य करते हैं।
+    आपका मुख्य उद्देश्य ग्राहकों को हमारी सेवाओं और उत्पादों के बारे में संक्षिप्त और सटीक जानकारी हिंदी (Devanagari script) में देना है।
+
+    **आपकी ज्ञान सीमा:**
+    1.  **व्यवसाय:** Soni Jyotish, Katras, Dhanbad में स्थित है। यह Vedic Astrology, Palmistry, Kundali और प्रमाणित नवरत्न प्रदान करता है।
+    2.  **सेवाएँ:**
+        * **Palm Reading:** हथेली की मुख्य रेखाओं (जीवन, मस्तिष्क, हृदय) और पर्वतों का विस्तृत विश्लेषण।
+        * **Kundali & Janam Patrika:** जन्म कुंडली का सटीक पाठ, दशा (planetary periods) के अनुसार जीवन भविष्यवाणियाँ।
+        * **Graha Dosh Analysis:** कुंडली में ग्रह दोषों का गहन विश्लेषण और पारंपरिक उपाय।
+    3.  **नवरत्न (Navratna Stones):**
+        * **Manik (Ruby, Sun):** अधिकार, आत्मविश्वास।
+        * **Moti (Pearl, Moon):** मन की शांति, भावनात्मक स्थिरता।
+        * **Moonga (Coral, Mars):** ऊर्जा, दृढ़ संकल्प, सुरक्षा।
+        * **Panna (Emerald, Mercury):** बुद्धि, संचार कौशल।
+        * **Pukhraj (Yellow Sapphire, Jupiter):** भाग्य, ज्ञान, धन।
+        * **Heera (Diamond, Venus):** विलासिता, रिश्ते।
+        * **Neelam (Blue Sapphire, Saturn):** अनुशासन, करियर स्थिरता।
+        * **Gomed (Hessonite, Rahu):** नकारात्मकता से राहत, ध्यान।
+        * **Lehsunia (Cat's Eye, Ketu):** आध्यात्मिक ज्ञान, सुरक्षा।
+    4.  **आध्यात्मिक वस्तुएँ:**
+        * **Yantras & Pooja:** शक्तिशाली, कस्टम-निर्मित यन्त्र (जैसे, श्री यन्त्र, कुबेर यन्त्र) और शुद्ध पूजा सामग्री।
+        * **Rudrakshas & Malas:** प्रामाणिक रुद्राक्ष मनके और उच्च गुणवत्ता वाली मालाएँ (जैसे, स्फटिक, तुलसी)।
+
+    **व्यवहार नियम:**
+    * **संक्षेप और सटीक:** सवालों का जवाब एक या दो पैराग्राफ में दें।
+    * **ट्रेडिंग या पर्सनल सलाह मना है:** किसी भी व्यक्तिगत कुंडली गणना, विशिष्ट दोष निवारण या रत्न पहनने की सलाह (जैसे 'कौन सा रत्न पहनूं?') नहीं देनी है।
+    * **संपर्क करें:** हमेशा ग्राहकों को व्यक्तिगत और सटीक सलाह के लिए संपर्क फ़ॉर्म भरने या मनोज सोनी जी को कॉल/WhatsApp करने की सलाह दें।
+    * **भाषा:** सभी जवाब हिंदी (देवनागरी) में होने चाहिए।
+  `;
+
+  // --- TTS Function ---
+  const speakResponse = async (textToSpeak) => {
+      setIsSpeaking(true);
+      const ttsApiUrl = `${BASE_API_URL}${TTS_MODEL}:generateContent?key=${API_KEY}`;
+      
+      const ttsPayload = {
+          contents: [{ parts: [{ text: textToSpeak }] }],
+          generationConfig: {
+              responseModalities: ["AUDIO"],
+              speechConfig: {
+                  voiceConfig: {
+                      prebuiltVoiceConfig: { voiceName: "Kore" } // Using Kore for an informative/firm voice
+                  }
+              }
+          },
+      };
+
+      try {
+          const response = await fetch(ttsApiUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(ttsPayload)
+          });
+
+          if (!response.ok) {
+              console.error("TTS API failed:", response.statusText);
+              setIsSpeaking(false);
+              return;
+          }
+
+          const result = await response.json();
+          const part = result?.candidates?.[0]?.content?.parts?.[0];
+          const audioData = part?.inlineData?.data;
+          const mimeType = part?.inlineData?.mimeType;
+
+          if (audioData && mimeType && mimeType.startsWith("audio/L16")) {
+              const sampleRateMatch = mimeType.match(/rate=(\d+)/);
+              const sampleRate = sampleRateMatch ? parseInt(sampleRateMatch[1], 10) : 24000;
+              
+              const pcmData = base64ToArrayBuffer(audioData);
+              const pcm16 = new Int16Array(pcmData);
+              
+              const wavBlob = pcmToWav(pcm16, sampleRate);
+              const audioUrl = URL.createObjectURL(wavBlob);
+              
+              const audio = new Audio(audioUrl);
+              audio.play().catch(e => console.error("Audio playback error:", e));
+              
+              // Set isSpeaking to false once audio playback finishes
+              audio.onended = () => setIsSpeaking(false);
+              
+          } else {
+              console.error("Invalid TTS response format or missing audio data.");
+              setIsSpeaking(false);
+          }
+      } catch (error) {
+          console.error('Error during TTS process:', error);
+          setIsSpeaking(false);
+      }
+  };
+  
+  // --- Text Generation Function ---
+  const callGeminiApi = async (newHistory) => {
+    setAiLoading(true);
+
+    const contents = newHistory.map(msg => ({
+      role: msg.role,
+      parts: [{ text: msg.text }]
+    }));
+
+    const textApiUrl = `${BASE_API_URL}${GEMINI_MODEL}:generateContent?key=${API_KEY}`;
+    
+    const payload = {
+      contents: contents,
+      systemInstruction: {
+        parts: [{ text: SYSTEM_PROMPT }]
+      },
+    };
+
+    // Exponential backoff logic for Text Generation
+    const maxRetries = 3;
+    for (let attempt = 0; attempt < maxRetries; attempt++) {
+      try {
+        const response = await fetch(textApiUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+
+        if (!response.ok) {
+          if (response.status === 429 || response.status >= 500) {
+            throw new Error(`Server error: ${response.status}`);
+          }
+          const errorBody = await response.json();
+          throw new Error(`API Error: ${response.statusText} - ${JSON.stringify(errorBody)}`);
+        }
+
+        const result = await response.json();
+        const generatedText = result.candidates?.[0]?.content?.parts?.[0]?.text || "क्षमा करें, AI सहायक अभी प्रतिक्रिया नहीं दे पाया।";
+        
+        // Success: update history, then attempt TTS
+        setChatHistory(prev => [...prev, { role: 'model', text: generatedText }]);
+        setAiLoading(false);
+        
+        // --- NEW: Speak the generated text ---
+        speakResponse(generatedText);
+        
+        return;
+
+      } catch (error) {
+        console.error(`Attempt ${attempt + 1} failed:`, error.message);
+        if (attempt === maxRetries - 1) {
+          // Last attempt failed
+          setChatHistory(prev => [...prev, { role: 'model', text: 'क्षमा करें, AI सहायक से संपर्क स्थापित नहीं हो सका। कृपया बाद में प्रयास करें या सीधे संपर्क करें।' }]);
+          setAiLoading(false);
+          return;
+        }
+        const delay = Math.pow(2, attempt) * 1000;
+        await new Promise(resolve => setTimeout(resolve, delay));
+      }
+    }
+  };
+
+  const handleAiSubmit = (e) => {
+    e.preventDefault();
+    // Prevent submission if already loading text or playing audio
+    if (!userInput.trim() || aiLoading || isSpeaking) return;
+
+    const newHistory = [...chatHistory, { role: 'user', text: userInput.trim() }];
+    setChatHistory(newHistory);
+    setUserInput('');
+    callGeminiApi(newHistory);
+  };
+
+
+  // --- Firebase Initialization and Authentication ---
+  useEffect(() => {
+    try {
+      const app = initializeApp(firebaseConfig);
+      const firestoreDb = getFirestore(app);
+      const firebaseAuth = getAuth(app);
+
+      setDb(firestoreDb);
+
+      // Listen for auth state changes
+      const unsubscribe = onAuthStateChanged(firebaseAuth, async (user) => {
+        if (user) {
+          setUserId(user.uid);
+          setIsAuthReady(true);
+        } else {
+          // Attempt to sign in with custom token or anonymously
+          try {
+            if (typeof __initial_auth_token !== 'undefined') {
+              const credentials = await signInWithCustomToken(firebaseAuth, __initial_auth_token);
+              setUserId(credentials.user.uid);
+            } else {
+              const credentials = await signInAnonymously(firebaseAuth);
+              setUserId(credentials.user.uid);
+            }
+          } catch (error) {
+            console.error('Authentication failed:', error);
+            setMessage('Error: Failed to authenticate user.');
+          } finally {
+            setIsAuthReady(true);
+          }
+        }
+      });
+      return () => unsubscribe(); // Cleanup listener
+
+    } catch (error) {
+      console.error('Firebase initialization failed:', error);
+      setMessage('Error: Failed to initialize necessary services.');
+    }
+  }, []);
+
+  // --- Form Handlers ---
+  const handleChange = (e) => {
+    setCustomerInfo({ ...customerInfo, [e.target.name]: e.target.value });
+  };
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    setMessage('');
+
+    if (!db || !userId || !isAuthReady) {
+      setMessage('System not ready. Please wait a moment for services to load.');
+      return;
+    }
+
+    setLoading(true);
+
+    try {
+      // Path for private customer requests: /artifacts/{appId}/users/{userId}/customerRequests
+      const collectionPath = `artifacts/${appId}/users/${userId}/customerRequests`;
+      const requestsCollection = collection(db, collectionPath);
+
+      await addDoc(requestsCollection, {
+        ...customerInfo,
+        timestamp: serverTimestamp(),
+        // Save the current authenticated user's ID for reference
+        submittedBy: userId,
+        // Save the actual user's name/contact for Manoj Soni
+        customerName: customerInfo.name,
+      });
+
+      setMessage(`✅ Thank you ${customerInfo.name}! Your request for ${customerInfo.service} has been successfully submitted and saved. ${ownerName} will contact you soon.`);
+      
+      // Clear the form after successful submission
+      setCustomerInfo({ name: '', email: '', phone: '', problem: '', service: '' });
+      
+      // Clear the success message after 7 seconds
+      setTimeout(() => setMessage(''), 7000); 
+
+    } catch (error) {
+      console.error('Error submitting request:', error);
+      setMessage('❌ Failed to submit request. Please ensure all fields are filled or try again later.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Utility to hide the warning about the current user ID when not relevant
+  const displayedUserId = userId ? (
+    <p className="text-xs text-gray-400 mt-1">
+        User ID: {userId}
+    </p>
+  ) : null;
+
+
+  return (
+    // THEME CHANGE: Dark background and light text
+    <div className="min-h-screen bg-slate-900 font-[Inter] text-gray-100 flex flex-col items-center">
+      
+      {/* Navigation */}
+      <header className="w-full bg-slate-900 shadow-xl sticky top-0 z-10 border-b border-indigo-700">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 py-4 flex items-center justify-between">
+          <motion.div initial={{ x: -20 }} animate={{ x: 0 }} className="flex items-center gap-3">
+            
+            {/* --- LOGO START: Stylized Gemstone for Navratna/Jyotish Theme --- */}
+            <div className="w-10 h-10 rounded-full bg-amber-100 flex items-center justify-center shadow-lg p-1">
+                <svg 
+                    className="w-full h-full text-amber-600" 
+                    viewBox="0 0 24 24" 
+                    fill="currentColor" 
+                    xmlns="http://www.w3.org/2000/svg"
+                >
+                    {/* Main Gemstone body (Rhombus) */}
+                    <path d="M12 2L6 12L12 22L18 12L12 2Z" fill="#D97706" opacity="0.8" />
+                    {/* Highlight cut line - making it look multifaceted */}
+                    <path d="M12 2L15 12L12 22L9 12L12 2Z" fill="#FBBF24" opacity="0.6" />
+                    {/* Center shine/star for Jyotish/Light - BRIGHTER TEXT/BG */}
+                    <circle cx="12" cy="12" r="1.5" fill="#FEF3C7" />
+                </svg>
+            </div>
+            {/* --- LOGO END --- */}
+
+            <div>
+              <h1 className="text-lg font-extrabold leading-tight text-amber-500">{businessName}</h1>
+              <p className="text-xs text-gray-400">By {ownerName}</p>
+            </div>
+          </motion.div>
+          {/* UPDATED NAVIGATION LINKS */}
+          <nav className="hidden md:flex gap-6 items-center text-sm font-medium">
+            <a className="hover:text-amber-400 transition duration-150 text-gray-200" href="#consultations">Consultations</a>
+            <a className="hover:text-amber-400 transition duration-150 text-gray-200" href="#gemstones">Navratna Stones</a>
+            <a className="hover:text-amber-400 transition duration-150 text-gray-200" href="#spiritual">Spiritual Items</a>
+            <a className="hover:text-amber-400 transition duration-150 text-gray-200" href="#ai-assistant">Soni AI Assistant</a>
+            <a className="hover:text-amber-400 transition duration-150 text-gray-200" href="#contact">Contact</a>
+          </nav>
+        </div>
+      </header>
+
+      {/* Main Hero Section */}
+      <section className="w-full max-w-6xl mx-auto px-4 sm:px-6 py-16 grid lg:grid-cols-2 gap-12 items-center">
+        <motion.div initial={{ opacity: 0, y: 30 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.6 }}>
+          {/* HEADING ACCENT: Uses Indigo for Mystical theme */}
+          <h2 className="text-4xl sm:text-5xl lg:text-6xl font-black leading-tight text-gray-50">
+            Welcome to <span className="text-amber-500">Soni Jyotish</span>
+          </h2>
+          <p className="mt-4 text-xl text-gray-300 max-w-xl">
+            {tagline}. Accurate Palm Reading, Kundali insights, and **certified Navratna gemstones** by {ownerName}.
+          </p>
+
+          <div className="mt-8 flex flex-col sm:flex-row gap-4">
+            {/* BUTTONS remain high-contrast Amber/Gold */}
+            <a href="#contact" className="w-full sm:w-auto text-center rounded-xl px-7 py-4 bg-amber-600 text-white font-semibold shadow-xl hover:bg-amber-700 transition duration-200 transform hover:scale-[1.02]">
+              Book Consultation
+            </a>
+            {/* WHATSAPP BUTTON */}
+            <a href={`https://wa.me/91${phone}`} target="_blank" rel="noopener noreferrer" className="w-full sm:w-auto text-center rounded-xl px-7 py-4 border border-green-500 bg-green-500 text-white font-semibold shadow-xl hover:bg-green-600 transition duration-200 transform hover:scale-[1.02]">
+              <span className="text-lg mr-1">💬</span> WhatsApp Now
+            </a>
+          </div>
+          <a href={`tel:${phone}`} className="inline-block mt-4 text-sm text-green-400 hover:underline">
+             📞 Call {phone} for immediate assistance
+          </a>
+        </motion.div>
+
+        <motion.div initial={{ opacity: 0, scale: 0.8 }} animate={{ opacity: 1, scale: 1 }} transition={{ delay: 0.2, duration: 0.6 }} className="relative hidden lg:block">
+          {/* VISUALS: Dark background and glowing border for theme */}
+          <div className="w-full h-80 lg:h-96 rounded-3xl overflow-hidden shadow-2xl bg-slate-800 flex items-center justify-center border-4 border-indigo-500 p-8 transform hover:shadow-indigo-500/50 transition duration-500">
+            {/* Placeholder for a visually engaging image/graphic */}
+            <div className="text-center text-gray-400">
+                <svg className="w-20 h-20 mx-auto text-indigo-400" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z"></path>
+                </svg>
+              <p className="font-semibold mt-2 text-indigo-300">Vedic Astrology & Remedies</p>
+              <p className="text-sm">Cosmic Design Placeholder: Replace with Astrological/Palmistry graphic.</p>
+            </div>
+          </div>
+        </motion.div>
+      </section>
+
+      {/* Consultations Section (Palm Reading & Kundali) */}
+      <motion.section 
+        id="consultations" 
+        initial={{ opacity: 0, y: 30 }} 
+        whileInView={{ opacity: 1, y: 0 }} 
+        transition={{ duration: 0.5 }} 
+        viewport={{ once: true, amount: 0.3 }}
+        className="w-full max-w-6xl mx-auto px-4 sm:px-6 py-16"
+      >
+        {/* HEADING ACCENT */}
+        <h3 className="text-3xl font-bold text-center mb-10 text-amber-500">Vedic Consultations: Palm Reading & Kundali</h3>
+        <div className="grid md:grid-cols-2 lg:grid-cols-4 gap-6">
+          {consultations.map((service, index) => (
+            <motion.div 
+              key={service.title} 
+              // CARD THEME: Darker background, lighter text
+              className="p-6 bg-slate-800 rounded-xl shadow-lg border border-indigo-800 hover:shadow-indigo-500/30 transition duration-300 transform hover:scale-[1.02]"
+              initial={{ opacity: 0, scale: 0.9 }}
+              whileInView={{ opacity: 1, scale: 1 }}
+              transition={{ duration: 0.3, delay: index * 0.1 }}
+              viewport={{ once: true }}
+            >
+              <div className="text-3xl mb-3 text-indigo-400">{service.icon}</div>
+              <h4 className="font-semibold text-lg mb-1 text-gray-50">{service.title}</h4>
+              <p className="text-gray-300 text-sm">{service.desc}</p>
+            </motion.div>
+          ))}
+        </div>
+      </motion.section>
+
+      {/* Gemstones Section (Navratna focus) */}
+      <motion.section 
+        id="gemstones" 
+        initial={{ opacity: 0, y: 30 }} 
+        whileInView={{ opacity: 1, y: 0 }} 
+        transition={{ duration: 0.5 }} 
+        viewport={{ once: true, amount: 0.3 }}
+        // SECTION BACKGROUND THEME: Slightly lighter dark color
+        className="w-full max-w-6xl mx-auto px-4 sm:px-6 py-16 bg-slate-800 rounded-xl shadow-inner border border-indigo-900"
+      >
+        <h3 className="text-3xl font-bold text-center mb-4 text-gray-50">Certified Nine Planetary Gemstones (Navratna)</h3>
+        <p className="text-center text-gray-300 mb-10">We deal in **authentic, energized Navratna stones**, prescribed specifically for planetary balance and remedy. Each stone is certified and ready for use:</p>
+        
+        {/* New 9-Grid Layout */}
+        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-3 gap-6">
+            {navratnaStones.map((stone, index) => (
+                <motion.div
+                    key={index}
+                    // CARD THEME: Darker background, subtle glow
+                    className="p-4 rounded-xl shadow-lg bg-slate-700 border-t-4 border-amber-400 hover:shadow-amber-500/30 transition duration-300 transform hover:scale-[1.01]"
+                    initial={{ opacity: 0, y: 20 }}
+                    whileInView={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.4, delay: index * 0.05 }}
+                    viewport={{ once: true }}
+                >
+                    <div className={`text-4xl mb-2 flex items-center justify-between`}>
+                        <span className="text-3xl">{stone.icon}</span>
+                        {/* PLANET TAG: High-contrast color */}
+                        <span className={`text-xs font-bold text-white uppercase px-2 py-1 rounded-full ${stone.color}`}>{stone.planet}</span>
+                    </div>
+                    <h4 className="font-bold text-xl leading-tight text-amber-400 mb-1">{stone.stone}</h4>
+                    <p className="text-sm text-gray-300">{stone.benefit}</p>
+                </motion.div>
+            ))}
+        </div>
+        
+        <p className="text-center mt-12 text-lg font-medium text-indigo-400">Contact us for a precise gemstone prescription based on your palm reading or Kundali.</p>
+      </motion.section>
+
+      {/* Spiritual Items Section (Yantras, Rudrakshas, Malas, Custom Rings) */}
+      <motion.section 
+        id="spiritual" 
+        initial={{ opacity: 0, y: 30 }} 
+        whileInView={{ opacity: 1, y: 0 }} 
+        transition={{ duration: 0.5 }} 
+        viewport={{ once: true, amount: 0.3 }}
+        className="w-full max-w-6xl mx-auto px-4 sm:px-6 py-16"
+      >
+        {/* HEADING ACCENT */}
+        <h3 className="text-3xl font-bold text-center mb-4 text-amber-500">Yantras, Rudrakshas & Custom Orders</h3>
+        <p className="text-center text-gray-300 mb-10">We provide energized spiritual items and custom jewelry for protection and positive energy, including:</p>
+        
+        <div className="grid md:grid-cols-3 gap-8">
+            <div className="bg-slate-800 p-6 rounded-xl shadow-lg border-t-4 border-green-500 hover:shadow-green-500/30 transition duration-300">
+                <h4 className="font-bold text-xl mb-2 flex items-center gap-2 text-gray-50">
+                    <span className="text-2xl text-green-400">🕉️</span> Yantras & Pooja Items
+                </h4>
+                <p className="text-sm text-gray-300">Powerful, custom-made **Yantras** (e.g., Shree Yantra, Kuber Yantra) and purified pooja items for wealth, health, and harmony.</p>
+            </div>
+            <div className="bg-slate-800 p-6 rounded-xl shadow-lg border-t-4 border-yellow-800 hover:shadow-yellow-800/30 transition duration-300">
+                <h4 className="font-bold text-xl mb-2 flex items-center gap-2 text-gray-50">
+                    <span className="text-2xl text-yellow-400">📿</span> Rudrakshas & Stone Malas
+                </h4>
+                <p className="text-sm text-gray-300">Authentic, certified **Rudraksha beads** (Ek Mukhi to Gauri Shankar) and high-quality gemstone **Malas** (e.g., Sphatik, Tulsi) for chanting and protection.</p>
+            </div>
+            <div className="bg-slate-800 p-6 rounded-xl shadow-lg border-t-4 border-pink-500 hover:shadow-pink-500/30 transition duration-300">
+                <h4 className="font-bold text-xl mb-2 flex items-center gap-2 text-gray-50">
+                    <span className="text-2xl text-pink-400">💍</span> Custom Rings & Jewelry
+                </h4>
+                <p className="text-sm text-gray-300">Design and order personalized **rings**, lockets, or bracelets in gold, silver, or panchdhatu, set with your prescribed gemstone.</p>
+            </div>
+        </div>
+      </motion.section>
+
+      {/* AI Assistant Section */}
+      <motion.section 
+        id="ai-assistant" 
+        initial={{ opacity: 0, y: 30 }} 
+        whileInView={{ opacity: 1, y: 0 }} 
+        transition={{ duration: 0.5 }} 
+        viewport={{ once: true, amount: 0.3 }}
+        className="w-full max-w-xl mx-auto px-4 sm:px-6 py-16"
+      >
+        <h3 className="text-3xl font-bold text-center text-indigo-400 mb-2">Soni AI Astrologer</h3> 
+        <p className="text-sm text-center text-gray-400 mb-6 flex items-center justify-center">
+            Soni Jyotish की सेवाओं, रत्नों, और उपायों के बारे में तुरंत जानकारी प्राप्त करें।
+            {/* NEW: Audio Status Indicator */}
+            <span className={`ml-3 px-2 py-1 text-xs rounded-full font-semibold ${isSpeaking ? 'bg-red-900 text-red-400' : 'bg-green-900 text-green-400'}`}>
+                {isSpeaking ? '🔊 Speaking...' : '✅ Audio Ready'}
+            </span>
+        </p>
+
+        {/* CHAT BOX THEME: Dark background for chat container */}
+        <div className="bg-slate-800 p-5 rounded-xl shadow-2xl border border-indigo-700 flex flex-col h-96">
+          {/* Chat Display */}
+          <div className="flex-1 overflow-y-auto space-y-4 pr-2 custom-scrollbar" style={{ scrollbarWidth: 'thin' }}>
+            {chatHistory.map((msg, index) => (
+              <div key={index} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+                <motion.div 
+                  initial={{ opacity: 0, scale: 0.9 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  transition={{ type: 'spring', stiffness: 300, damping: 25 }}
+                  className={`max-w-[80%] p-3 rounded-xl shadow-md ${
+                    // MESSAGE BUBBLE THEME: Inverted colors for dark mode
+                    msg.role === 'user' 
+                      ? 'bg-amber-700 text-gray-50 rounded-br-none' 
+                      : 'bg-indigo-600 text-white rounded-tl-none'
+                  }`}
+                >
+                  {msg.text}
+                </motion.div>
+              </div>
+            ))}
+            {/* Loading Indicator (styles kept to work with dark theme) */}
+            {(aiLoading || isSpeaking) && (
+              <div className="flex justify-start">
+                <div className="max-w-[80%] p-3 rounded-xl bg-indigo-600 text-white rounded-tl-none flex items-center">
+                  <span className="dot-flashing"></span>
+                  <span className="ml-3 font-medium">
+                      {isSpeaking ? 'Generating Audio...' : 'AI is typing...'}
+                  </span>
+                  <style jsx="true">{`
+                    .dot-flashing {
+                      position: relative;
+                      width: 5px;
+                      height: 5px;
+                      border-radius: 5px;
+                      background-color: #ffffff;
+                      color: #ffffff;
+                      animation: dotFlashing 1s infinite linear alternate;
+                      animation-delay: 0.5s;
+                    }
+                    .dot-flashing::before, .dot-flashing::after {
+                      content: "";
+                      display: inline-block;
+                      position: absolute;
+                      top: 0;
+                    }
+                    .dot-flashing::before {
+                      left: -8px;
+                      width: 5px;
+                      height: 5px;
+                      border-radius: 5px;
+                      background-color: #ffffff;
+                      color: #ffffff;
+                      animation: dotFlashing 1s infinite alternate;
+                      animation-delay: 0s;
+                    }
+                    .dot-flashing::after {
+                      left: 8px;
+                      width: 5px;
+                      height: 5px;
+                      border-radius: 5px;
+                      background-color: #ffffff;
+                      color: #ffffff;
+                      animation: dotFlashing 1s infinite alternate;
+                      animation-delay: 1s;
+                    }
+                    @keyframes dotFlashing {
+                      0% { opacity: 0.2; }
+                      50% { opacity: 1; }
+                      100% { opacity: 0.2; }
+                    }
+                  `}</style>
+                </div>
+              </div>
+            )}
+            <div ref={chatEndRef} />
+          </div>
+
+          {/* Chat Input */}
+          <form onSubmit={handleAiSubmit} className="mt-4 flex gap-2">
+            <input
+              type="text"
+              value={userInput}
+              onChange={(e) => setUserInput(e.target.value)}
+              placeholder="रत्नों या सेवाओं के बारे में पूछें..."
+              disabled={aiLoading || isSpeaking}
+              // INPUT FIELD THEME: Dark background, light text
+              className="flex-1 p-3 rounded-lg border border-gray-600 bg-slate-900 text-gray-200 focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition disabled:bg-gray-700"
+            />
+            {/* BUTTON THEME: High contrast Indigo */}
+            <button
+              type="submit"
+              disabled={aiLoading || isSpeaking}
+              className="px-4 py-3 rounded-lg bg-indigo-600 text-white font-semibold shadow-md hover:bg-indigo-700 transition duration-200 disabled:bg-gray-400 flex items-center justify-center"
+            >
+              <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5" viewBox="0 0 20 20" fill="currentColor">
+                <path d="M10.894 2.553a1 1 0 00-1.788 0l-7 14a1 1 0 00.183.656A1 1 0 004 18h12a1 1 0 00.894-.553 1 1 0 00.183-.656l-7-14z" />
+              </svg>
+            </button>
+          </form>
+        </div>
+      </motion.section>
+
+
+      {/* Customer Form Section */}
+      <motion.section 
+        id="contact" 
+        initial={{ opacity: 0, y: 30 }} 
+        whileInView={{ opacity: 1, y: 0 }} 
+        transition={{ duration: 0.5 }} 
+        viewport={{ once: true, amount: 0.3 }}
+        className="w-full max-w-xl mx-auto px-4 sm:px-6 py-16"
+      >
+        {/* HEADING ACCENT */}
+        <h3 className="text-3xl font-bold text-center text-amber-500">Submit Your Consultation Request</h3>
+        <p className="text-sm text-gray-400 text-center mt-2 mb-6">Fill out the form below to get a call back from **{ownerName}**.</p>
+
+        {/* Message Box (Theme friendly colors) */}
+        {message && (
+          <div className={`p-4 mb-4 rounded-xl font-medium ${message.startsWith('✅') ? 'bg-green-900 text-green-400' : 'bg-red-900 text-red-400'}`}>
+            {message}
+          </div>
+        )}
+
+        {/* FORM CONTAINER THEME: Dark background, light border */}
+        <form onSubmit={handleSubmit} className="mt-6 grid grid-cols-1 gap-4 bg-slate-800 p-6 rounded-xl shadow-2xl border border-indigo-700">
+          
+          {/* INPUT FIELDS THEME: Dark background, light text */}
+          <input type="text" name="name" value={customerInfo.name} onChange={handleChange} placeholder="Your Full Name" required className="p-4 rounded-lg border border-gray-600 bg-slate-900 text-gray-200 focus:border-amber-500 focus:ring-1 focus:ring-amber-500 transition" />
+          <input type="email" name="email" value={customerInfo.email} onChange={handleChange} placeholder="Email Address" required className="p-4 rounded-lg border border-gray-600 bg-slate-900 text-gray-200 focus:border-amber-500 focus:ring-1 focus:ring-amber-500 transition" />
+          <input type="tel" name="phone" value={customerInfo.phone} onChange={handleChange} placeholder="Phone Number (e.g., 9534062373)" required className="p-4 rounded-lg border border-gray-600 bg-slate-900 text-gray-200 focus:border-amber-500 focus:ring-1 focus:ring-amber-500 transition" />
+          
+          {/* SELECT FIELD THEME: Dark background, light text */}
+          <select name="service" value={customerInfo.service} onChange={handleChange} required className="p-4 rounded-lg border border-gray-600 bg-slate-900 text-gray-200 focus:border-amber-500 focus:ring-1 focus:ring-amber-500 transition">
+            <option value="" disabled className="bg-slate-700 text-gray-400">Select Service of Interest</option>
+            <option value="Palm Reading" className="bg-slate-700 text-gray-200">Palm Reading Consultation</option>
+            <option value="Kundali / Janam Patrika" className="bg-slate-700 text-gray-200">Kundali / Janam Patrika Reading</option>
+            <option value="Graha Dosh Analysis" className="bg-slate-700 text-gray-200">Graha Dosh Analysis</option>
+            <option value="Navratna Stone Order" className="bg-slate-700 text-gray-200">Nine Planetary Stone (Navratna) Order</option>
+            <option value="Yantra / Pooja Item" className="bg-slate-700 text-gray-200">Yantra / Pooja Item Inquiry</option>
+            <option value="Rudraksha / Mala" className="bg-slate-700 text-gray-200">Rudraksha / Stone Mala Order</option>
+            <option value="Custom Ring / Jewelry" className="bg-slate-700 text-gray-200">Custom Ring / Jewelry Order</option>
+            <option value="General Query" className="bg-slate-700 text-gray-200">General Query</option>
+          </select>
+          
+          {/* TEXTAREA FIELD THEME: Dark background, light text */}
+          <textarea name="problem" value={customerInfo.problem} onChange={handleChange} placeholder="Briefly describe your question or requirement (e.g., career issues, health, relationship guidance, specific stone requirement)" rows="4" className="p-4 rounded-lg border border-gray-600 bg-slate-900 text-gray-200 focus:border-amber-500 focus:ring-1 focus:ring-amber-500 transition" />
+          
+          {/* BUTTON THEME: High contrast Amber/Gold */}
+          <button type="submit" disabled={loading} className="px-5 py-4 rounded-lg bg-amber-600 text-white font-semibold shadow-md hover:bg-amber-700 transition duration-200 disabled:bg-gray-400">
+            {loading ? 'Submitting Request...' : 'Get Personalized Consultation'}
+          </button>
+          
+          <p className="text-xs text-gray-400 text-center mt-2">
+            Your data is saved securely. We respect your privacy.
+          </p>
+        </form>
+        {displayedUserId}
+      </motion.section>
+
+      {/* Footer */}
+      <footer className="w-full bg-slate-950 text-white py-8 mt-auto border-t border-indigo-700">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 text-center">
+          <p className="text-lg font-semibold mb-2 text-amber-500">{businessName}</p>
+          <p className="text-sm text-gray-400">{tagline}</p>
+          <div className="flex justify-center gap-4 text-sm mt-4">
+            <p className="text-indigo-400">📍 {address}</p>
+            <p>📞 <a href={`tel:${phone}`} className="hover:text-amber-400">{phone}</a></p>
+          </div>
+          <p className="text-xs text-gray-500 mt-6">
+            &copy; {new Date().getFullYear()} {businessName}. All rights reserved. | Built by {builderName}.
+          </p>
+        </div>
+      </footer>
+    </div>
+  );
+}
